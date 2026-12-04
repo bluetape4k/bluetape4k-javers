@@ -131,6 +131,13 @@ projector.use {
 }
 ```
 
+기본값인 `subscribeOnStart = true`에서는 첫 consumer assignment가 관찰되기 전의
+empty poll을 idle로 계산하지 않습니다. assignment가 `maxIdlePolls + 1`번 poll 뒤에도
+준비되지 않으면 replay를 fail-closed합니다. caller-owned consumer는 설정된 topic에
+대해서만 assign 또는 subscribe되어야 합니다. 다른 topic의 record가 섞이면 projection과
+offset commit 전에 거부하며, 성공한 offset commit도 설정된 topic partition으로
+명시적으로 제한됩니다.
+
 Projector가 config에서 consumer를 직접 만들 때는 governed `bluetape4k-kafka`
 `consumerOf(...)` helper를 사용합니다. 호출자가 소유한 `Consumer<String, String>`를
 직접 넘길 수도 있습니다.

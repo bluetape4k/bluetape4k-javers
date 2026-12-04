@@ -22,6 +22,7 @@ import org.apache.kafka.clients.consumer.Consumer
 import org.apache.kafka.clients.consumer.ConsumerRecord
 import org.apache.kafka.clients.consumer.ConsumerRecords
 import org.apache.kafka.clients.consumer.CloseOptions
+import org.apache.kafka.clients.consumer.OffsetAndMetadata
 import org.apache.kafka.common.Node
 import org.apache.kafka.common.PartitionInfo
 import org.apache.kafka.common.TopicPartition
@@ -68,8 +69,28 @@ class KafkaCdoSnapshotProjectorTest {
         failure.message shouldBeEqualTo
             "Kafka snapshot projection requires a single-partition topic. topic=audit.snapshots, partitions=2"
         verify(exactly = 0) { consumer.poll(any<Duration>()) }
-        verify(exactly = 0) { consumer.commitSync() }
+        verify(exactly = 0) { consumer.commitSync(any<Map<TopicPartition, OffsetAndMetadata>>()) }
         targetRepository.getHeadId().shouldBeNull()
+    }
+
+    @Test
+    fun `projectOnce rejects records from a foreign topic before projection`() {
+        val source = snapshotFixture()
+        val consumer = mockConsumer(mixedTopicRecords(source.encodedSnapshot))
+        val targetRepository = CaffeineCdoSnapshotRepository()
+        val targetJavers = newJavers(targetRepository)
+        val projector = KafkaCdoSnapshotProjector(
+            consumer = consumer,
+            jsonConverter = targetJavers.jsonConverter,
+            projectionRepository = targetRepository,
+            options = projectionOptions(),
+        )
+
+        assertFailsWith<IllegalStateException> { projector.projectOnce() }
+
+        targetRepository.getHeadId().shouldBeNull()
+        targetRepository.loadSnapshots(source.globalIdValue) shouldHaveSize 0
+        verify(exactly = 0) { consumer.commitSync(any<Map<TopicPartition, OffsetAndMetadata>>()) }
     }
 
     @Test
@@ -121,7 +142,29 @@ class KafkaCdoSnapshotProjectorTest {
         result.skippedSnapshots shouldBeEqualTo 0
         targetRepository.loadSnapshots(source.globalIdValue) shouldHaveSize 1
         targetRepository.getHeadId() shouldBeEqualTo source.snapshot.commitMetadata.id
-        verify(exactly = 1) { consumer.commitSync() }
+        verify(exactly = 1) { consumer.commitSync(any<Map<TopicPartition, OffsetAndMetadata>>()) }
+    }
+
+    @Test
+    fun `projectOnce commits explicit offsets for the configured topic`() {
+        val source = snapshotFixture()
+        val targetRepository = CaffeineCdoSnapshotRepository()
+        val targetJavers = newJavers(targetRepository)
+        val consumer = mockConsumer(records(source.encodedSnapshot))
+        val projector = KafkaCdoSnapshotProjector(
+            consumer = consumer,
+            jsonConverter = targetJavers.jsonConverter,
+            projectionRepository = targetRepository,
+            options = projectionOptions(),
+        )
+
+        projector.projectOnce()
+
+        verify(exactly = 1) {
+            consumer.commitSync(
+                mapOf(TopicPartition("audit.snapshots", 0) to OffsetAndMetadata(1L)),
+            )
+        }
     }
 
     @Test
@@ -145,7 +188,7 @@ class KafkaCdoSnapshotProjectorTest {
         targetRepository.loadSnapshots(source.globalIdValue).map { it.version } shouldBeEqualTo listOf(2L, 1L)
         targetJavers.findSnapshots(QueryBuilder.byInstanceId(1, SnapshotEntity::class.java).build())
             .map { it.version } shouldBeEqualTo listOf(2L, 1L)
-        verify(exactly = 1) { consumer.commitSync() }
+        verify(exactly = 1) { consumer.commitSync(any<Map<TopicPartition, OffsetAndMetadata>>()) }
     }
 
     @Test
@@ -173,7 +216,7 @@ class KafkaCdoSnapshotProjectorTest {
             targetRepository.loadSnapshots(source.globalIdValue).map { it.version } shouldBeEqualTo listOf(2L, 1L)
             targetJavers.findSnapshots(QueryBuilder.byInstanceId(1, SnapshotEntity::class.java).build())
                 .map { it.version } shouldBeEqualTo listOf(2L, 1L)
-            verify(exactly = 1) { consumer.commitSync() }
+            verify(exactly = 1) { consumer.commitSync(any<Map<TopicPartition, OffsetAndMetadata>>()) }
         } finally {
             transaction(database) {
                 SchemaUtils.drop(CdoSnapshotTable, CommitTable)
@@ -202,7 +245,7 @@ class KafkaCdoSnapshotProjectorTest {
         result.skippedSnapshots shouldBeEqualTo 1
         targetRepository.loadSnapshots(source.globalIdValue) shouldHaveSize 1
         targetRepository.getHeadId() shouldBeEqualTo source.snapshot.commitMetadata.id
-        verify(exactly = 1) { consumer.commitSync() }
+        verify(exactly = 1) { consumer.commitSync(any<Map<TopicPartition, OffsetAndMetadata>>()) }
     }
 
     @Test
@@ -222,7 +265,7 @@ class KafkaCdoSnapshotProjectorTest {
         assertFailsWith<IllegalStateException> { projector.projectOnce() }
         targetRepository.loadSnapshots(source.globalIdValue) shouldHaveSize 1
         targetRepository.getHeadId().shouldBeNull()
-        verify(exactly = 0) { consumer.commitSync() }
+        verify(exactly = 0) { consumer.commitSync(any<Map<TopicPartition, OffsetAndMetadata>>()) }
     }
 
     @Test
@@ -246,7 +289,7 @@ class KafkaCdoSnapshotProjectorTest {
         assertFailsWith<IllegalStateException> { projector.projectOnce() }
         restarted.loadSnapshots(source.globalIdValue) shouldHaveSize 1
         restarted.getHeadId().shouldBeNull()
-        verify(exactly = 0) { consumer.commitSync() }
+        verify(exactly = 0) { consumer.commitSync(any<Map<TopicPartition, OffsetAndMetadata>>()) }
     }
 
     @Test
@@ -284,7 +327,7 @@ class KafkaCdoSnapshotProjectorTest {
         assertFailsWith<IllegalArgumentException> {
             projector.projectOnce()
         }
-        verify(exactly = 0) { consumer.commitSync() }
+        verify(exactly = 0) { consumer.commitSync(any<Map<TopicPartition, OffsetAndMetadata>>()) }
     }
 
     @Test
@@ -323,6 +366,62 @@ class KafkaCdoSnapshotProjectorTest {
         assertFailsWith<IllegalArgumentException> {
             projector.replayUntilIdle(maxIdlePolls = 0)
         }
+    }
+
+    @Test
+    fun `replayUntilIdle waits for assignment before counting an empty poll`() {
+        val source = snapshotFixture()
+        val targetRepository = CaffeineCdoSnapshotRepository()
+        val targetJavers = newJavers(targetRepository)
+        val consumer = mockConsumer(emptyRecords())
+        val topicPartition = TopicPartition("audit.snapshots", 0)
+        every { consumer.poll(any<Duration>()) } returnsMany listOf(
+            emptyRecords(),
+            records(source.encodedSnapshot),
+            emptyRecords(),
+        )
+        var assignmentCalls = 0
+        every { consumer.assignment() } answers {
+            assignmentCalls++
+            if (assignmentCalls == 1) emptySet() else setOf(topicPartition)
+        }
+        val projector = KafkaCdoSnapshotProjector(
+            consumer = consumer,
+            jsonConverter = targetJavers.jsonConverter,
+            projectionRepository = targetRepository,
+            options = KafkaCdoSnapshotProjectionOptions(
+                topic = "audit.snapshots",
+                subscribeOnStart = true,
+            ),
+        )
+
+        val result = projector.replayUntilIdle(maxIdlePolls = 1)
+
+        result.projectedSnapshots shouldBeEqualTo 1
+        targetRepository.getHeadId() shouldBeEqualTo source.snapshot.commitMetadata.id
+    }
+
+    @Test
+    fun `replayUntilIdle rejects an assignment for a foreign topic`() {
+        val targetRepository = CaffeineCdoSnapshotRepository()
+        val targetJavers = newJavers(targetRepository)
+        val consumer = mockConsumer(emptyRecords())
+        every { consumer.assignment() } returns setOf(TopicPartition("other.events", 0))
+        val projector = KafkaCdoSnapshotProjector(
+            consumer = consumer,
+            jsonConverter = targetJavers.jsonConverter,
+            projectionRepository = targetRepository,
+            options = KafkaCdoSnapshotProjectionOptions(
+                topic = "audit.snapshots",
+                subscribeOnStart = true,
+            ),
+        )
+
+        assertFailsWith<IllegalStateException> {
+            projector.replayUntilIdle(maxIdlePolls = 1)
+        }
+
+        verify(exactly = 2) { consumer.poll(any<Duration>()) }
     }
 
     private fun snapshotFixture(): SnapshotFixture {
@@ -367,6 +466,7 @@ class KafkaCdoSnapshotProjectorTest {
         every { consumer.poll(any<Duration>()) } returns records
         every { consumer.partitionsFor(any()) } returns listOf(partitionInfo(0))
         every { consumer.commitSync() } just Runs
+        every { consumer.commitSync(any<Map<TopicPartition, OffsetAndMetadata>>()) } just Runs
         every { consumer.close(any<CloseOptions>()) } just Runs
         return consumer
     }
@@ -389,6 +489,22 @@ class KafkaCdoSnapshotProjectorTest {
             }
             .toMap()
         return ConsumerRecords(recordsByPartition, emptyMap())
+    }
+
+    private fun mixedTopicRecords(value: String): ConsumerRecords<String, String> {
+        val configuredTopic = TopicPartition("audit.snapshots", 0)
+        val foreignTopic = TopicPartition("other.events", 0)
+        return ConsumerRecords(
+            mapOf(
+                configuredTopic to listOf(
+                    ConsumerRecord("audit.snapshots", 0, 0L, "configured-key", value),
+                ),
+                foreignTopic to listOf(
+                    ConsumerRecord("other.events", 0, 0L, "foreign-key", value),
+                ),
+            ),
+            emptyMap(),
+        )
     }
 
     private fun partitionInfo(partition: Int): PartitionInfo =

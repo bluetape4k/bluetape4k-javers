@@ -4,12 +4,15 @@ import io.bluetape4k.javers.codecs.JaversCodec
 import io.bluetape4k.javers.repository.AbstractCdoSnapshotRepository
 import io.bluetape4k.assertions.shouldBeEqualTo
 import io.bluetape4k.assertions.shouldBeGreaterThan
+import io.bluetape4k.assertions.shouldBeNull
 import io.bluetape4k.assertions.shouldHaveSize
 import io.bluetape4k.assertions.assertFailsWith
 import io.bluetape4k.codec.Base58
 import io.bluetape4k.logging.KLogging
+import io.bluetape4k.redis.lettuce.codec.LettuceBinaryCodecs
 import io.bluetape4k.testcontainers.storage.RedisServer
 import io.lettuce.core.RedisClient
+import io.lettuce.core.TransactionResult
 import io.lettuce.core.api.StatefulRedisConnection
 import io.lettuce.core.api.sync.RedisCommands
 import io.lettuce.core.codec.RedisCodec
@@ -21,6 +24,7 @@ import io.mockk.verify
 import org.javers.core.JaversBuilder
 import org.javers.core.model.SnapshotEntity
 import org.junit.jupiter.api.Test
+import java.util.stream.Stream
 
 class LettuceJaversCommitTest: AbstractRedisCdoSnapshotRepositoryParityTest() {
 
@@ -65,12 +69,17 @@ class LettuceJaversCommitTest: AbstractRedisCdoSnapshotRepositoryParityTest() {
         val writeConnection = mockk<StatefulRedisConnection<String, Any>>(relaxed = true)
         val readCommands = mockk<RedisCommands<String, Any>>(relaxed = true)
         val writeCommands = mockk<RedisCommands<String, Any>>(relaxed = true)
+        val transactionResult = mockk<TransactionResult>()
 
         every { client.connect(any<RedisCodec<String, Any>>()) } returnsMany listOf(readConnection, writeConnection)
         every { readConnection.sync() } returns readCommands
         every { writeConnection.sync() } returns writeCommands
         every { readCommands.hgetall(any()) } returns emptyMap()
         every { readCommands.hget(any(), any()) } returns null
+        every { transactionResult.wasDiscarded() } returns false
+        every { transactionResult.size() } returns 3
+        every { transactionResult.stream() } returns Stream.empty()
+        every { writeCommands.exec() } returns transactionResult
 
         val repository = LettuceCdoSnapshotRepository("lifecycle-commit", client)
         val javers = JaversBuilder.javers()
@@ -140,6 +149,88 @@ class LettuceJaversCommitTest: AbstractRedisCdoSnapshotRepositoryParityTest() {
 
         verify(exactly = 1) { writeCommands.multi() }
         verify(exactly = 1) { writeCommands.discard() }
+    }
+
+    @Test
+    fun `persist rejects command level exec failures before advancing head`() {
+        val client = mockk<RedisClient>(relaxed = true)
+        val readConnection = mockk<StatefulRedisConnection<String, Any>>(relaxed = true)
+        val writeConnection = mockk<StatefulRedisConnection<String, Any>>(relaxed = true)
+        val readCommands = mockk<RedisCommands<String, Any>>(relaxed = true)
+        val writeCommands = mockk<RedisCommands<String, Any>>(relaxed = true)
+        val transactionResult = mockk<TransactionResult>()
+
+        every { client.connect(any<RedisCodec<String, Any>>()) } returnsMany listOf(readConnection, writeConnection)
+        every { readConnection.sync() } returns readCommands
+        every { writeConnection.sync() } returns writeCommands
+        every { readCommands.hgetall(any()) } returns emptyMap()
+        every { readCommands.hget(any(), any()) } returns null
+        every { transactionResult.wasDiscarded() } returns false
+        every { transactionResult.size() } returns 3
+        every { transactionResult.stream() } returns Stream.of(
+            1L,
+            IllegalStateException("WRONGTYPE simulated command failure"),
+            1L,
+        )
+        every { writeCommands.exec() } returns transactionResult
+
+        val repository = LettuceCdoSnapshotRepository("transaction-command-failure", client)
+        val javers = JaversBuilder.javers()
+            .registerJaversRepository(repository)
+            .build()
+
+        assertFailsWith<RuntimeException> {
+            javers.commit("author", SnapshotEntity(31))
+        }
+
+        repository.getHeadId().shouldBeNull()
+        verify(exactly = 1) { writeCommands.discard() }
+    }
+
+    @Test
+    fun `partial exec failure leaves pending metadata that restart excludes from head`() {
+        val sourceRepository = LettuceCdoSnapshotRepository(
+            "transaction-partial-source-${Base58.randomString(8)}",
+            lettuceClient,
+        )
+        val sourceSnapshot = JaversBuilder.javers()
+            .registerJaversRepository(sourceRepository)
+            .build()
+            .commit("author", SnapshotEntity(32))
+            .snapshots
+            .single()
+
+        val repositoryName = "transaction-partial-${Base58.randomString(8)}"
+        val cacheSetKey = "javers:$repositoryName:globalId:set"
+        val pendingTransactionSetKey = "javers:$repositoryName:pending-transaction:set"
+
+        lettuceClient.connect().use { connection ->
+            connection.sync().set(cacheSetKey, "wrong-type")
+        }
+
+        val repository = LettuceCdoSnapshotRepository(repositoryName, lettuceClient)
+        JaversBuilder.javers()
+            .registerJaversRepository(repository)
+            .build()
+
+        assertFailsWith<RuntimeException> {
+            repository.projectSnapshot(sourceSnapshot)
+        }
+
+        lettuceClient.connect(LettuceBinaryCodecs.lz4Fory<Any>()).use { connection ->
+            val commands = connection.sync()
+            val pendingKeys = commands.hkeys(pendingTransactionSetKey)
+            pendingKeys.shouldHaveSize(1)
+        }
+
+        val restarted = LettuceCdoSnapshotRepository(repositoryName, lettuceClient)
+        JaversBuilder.javers()
+            .registerJaversRepository(restarted)
+            .build()
+        restarted.getHeadId().shouldBeNull()
+        assertFailsWith<IllegalStateException> {
+            restarted.projectSnapshot(sourceSnapshot)
+        }
     }
 
     @Test
