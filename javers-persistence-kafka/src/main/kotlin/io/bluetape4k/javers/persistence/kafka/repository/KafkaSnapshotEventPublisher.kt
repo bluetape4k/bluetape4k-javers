@@ -5,7 +5,6 @@ import io.bluetape4k.javers.repository.event.CdoSnapshotEventPublisher
 import io.bluetape4k.support.requireNotBlank
 import org.springframework.kafka.core.KafkaTemplate
 import java.time.Duration
-import java.util.concurrent.TimeUnit
 
 /**
  * Spring Kafka [KafkaTemplate]를 통해 JaVers snapshot event를 publish합니다.
@@ -14,7 +13,7 @@ import java.util.concurrent.TimeUnit
  * - [topic]이 설정되어 있으면 해당 topic으로 publish하고, 그렇지 않으면 [KafkaTemplate.sendDefault]로
  *   template default topic에 publish합니다.
  * - Kafka record key에는 [keyMapper]를 사용합니다.
- * - send acknowledgement를 [publishTimeout]까지 기다립니다.
+ * - send acknowledgement를 [publishTimeout]까지 nanosecond precision으로 기다립니다.
  * - interrupted publish를 전파하기 전에 interrupt status를 복원합니다.
  */
 class KafkaSnapshotEventPublisher private constructor(
@@ -74,7 +73,8 @@ class KafkaSnapshotEventPublisher private constructor(
                 ?.let { kafkaOperations.send(it, key, event.payload) }
                 ?: kafkaOperations.sendDefault(key, event.payload)
 
-            result.get(publishTimeout.toMillis(), TimeUnit.MILLISECONDS)
+            val timeout = publishTimeout.toKafkaPublishTimeout()
+            result.get(timeout.value, timeout.unit)
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             throw RuntimeException("Kafka publish interrupted for $keyDiagnostics", e)

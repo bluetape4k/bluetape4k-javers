@@ -17,6 +17,7 @@ import io.bluetape4k.javers.repository.event.CdoSnapshotEvent
 import io.bluetape4k.javers.repository.event.CdoSnapshotEventCodecIds
 import io.bluetape4k.javers.repository.event.CdoSnapshotEventMetadata
 import io.bluetape4k.logging.KLogging
+import io.mockk.mockk
 import org.javers.core.Javers
 import org.javers.core.JaversBuilder
 import org.javers.core.commit.CommitId
@@ -32,6 +33,7 @@ import org.springframework.kafka.support.SendResult
 import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 
 /**
  * NOTE: **Redis나 MongoDB와 같이 테스트는 할 수 없고, snapshot 저장을 수행하는 테스트만 해야 한다**
@@ -40,6 +42,8 @@ import java.util.concurrent.CompletableFuture
 class KafkaCdoSnapshotRepositoryTest: AbstractJaversCommitTest() {
 
     companion object: KLogging()
+
+    private val sendResult = mockk<SendResult<String, String>>(relaxed = true)
 
     private val kafkaRepository by lazy {
         KafkaCdoSnapshotRepository(KafkaProvider.kafkaTemplate)
@@ -267,6 +271,29 @@ class KafkaCdoSnapshotRepositoryTest: AbstractJaversCommitTest() {
     }
 
     @Test
+    fun `publisher preserves sub-millisecond publish timeout precision`() {
+        val future = RecordingCompletableFuture(sendResult)
+        val kafkaTemplate = object : KafkaTemplate<String, String>(KafkaProvider.producerFactory) {
+            override fun sendDefault(key: String, data: String?): CompletableFuture<SendResult<String, String>> = future
+        }
+        kafkaTemplate.setDefaultTopic(KafkaProvider.TEST_TOPIC)
+
+        listOf(
+            Duration.ofNanos(1) to 1L,
+            Duration.ofNanos(999_000) to 999_000L,
+            Duration.ofMillis(1) to 1_000_000L,
+        ).forEach { (publishTimeout, expectedNanos) ->
+            KafkaSnapshotEventPublisher(
+                kafkaOperations = kafkaTemplate,
+                publishTimeout = publishTimeout,
+            ).publish(snapshotEvent(), "Entity/1")
+
+            future.recordedTimeout shouldBeEqualTo expectedNanos
+            future.recordedUnit shouldBeEqualTo TimeUnit.NANOSECONDS
+        }
+    }
+
+    @Test
     fun `publisher sends to explicit topic when configured`() {
         val kafkaTemplate = explicitTopicKafkaTemplate()
         val publisher = KafkaSnapshotEventPublisher.withTopic(
@@ -424,6 +451,22 @@ class KafkaCdoSnapshotRepositoryTest: AbstractJaversCommitTest() {
     private class InterruptedCompletableFuture: CompletableFuture<SendResult<String, String>>() {
         override fun get(timeout: Long, unit: java.util.concurrent.TimeUnit): SendResult<String, String> =
             throw InterruptedException("interrupted")
+    }
+
+    private class RecordingCompletableFuture(
+        private val result: SendResult<String, String>,
+    ): CompletableFuture<SendResult<String, String>>() {
+        var recordedTimeout: Long? = null
+            private set
+
+        var recordedUnit: TimeUnit? = null
+            private set
+
+        override fun get(timeout: Long, unit: TimeUnit): SendResult<String, String> {
+            recordedTimeout = timeout
+            recordedUnit = unit
+            return result
+        }
     }
 
     private class RecordingKafkaTemplate: KafkaTemplate<String, String>(KafkaProvider.producerFactory) {

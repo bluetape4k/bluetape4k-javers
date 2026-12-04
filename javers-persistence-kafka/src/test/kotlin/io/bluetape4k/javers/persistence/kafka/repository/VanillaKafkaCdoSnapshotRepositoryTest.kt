@@ -188,6 +188,29 @@ class VanillaKafkaCdoSnapshotRepositoryTest {
     }
 
     @Test
+    fun `publisher preserves sub-millisecond publish timeout precision`() {
+        val future = RecordingFuture(recordMetadata)
+        every { producer.send(any()) } returns future
+
+        listOf(
+            Duration.ofNanos(1) to 1L,
+            Duration.ofNanos(999_000) to 999_000L,
+            Duration.ofMillis(1) to 1_000_000L,
+        ).forEach { (publishTimeout, expectedNanos) ->
+            VanillaKafkaSnapshotEventPublisher(
+                producer = producer,
+                options = VanillaKafkaCdoSnapshotRepositoryOptions(
+                    topic = "audit.snapshots",
+                    publishTimeout = publishTimeout,
+                ),
+            ).publish(snapshotEvent(), "Entity/1")
+
+            future.recordedTimeout shouldBeEqualTo expectedNanos
+            future.recordedUnit shouldBeEqualTo TimeUnit.NANOSECONDS
+        }
+    }
+
+    @Test
     fun `saveSnapshot propagates timeout when Kafka publish does not complete`() {
         val sensitiveKey = "account:alice@example.com"
         every { producer.send(any()) } returns CompletableFuture<RecordMetadata>()
@@ -465,5 +488,25 @@ class VanillaKafkaCdoSnapshotRepositoryTest {
         override fun isDone(): Boolean = false
         override fun get(): RecordMetadata = throw InterruptedException("interrupted")
         override fun get(timeout: Long, unit: TimeUnit): RecordMetadata = throw InterruptedException("interrupted")
+    }
+
+    private class RecordingFuture(
+        private val result: RecordMetadata,
+    ): Future<RecordMetadata> {
+        var recordedTimeout: Long? = null
+            private set
+
+        var recordedUnit: TimeUnit? = null
+            private set
+
+        override fun cancel(mayInterruptIfRunning: Boolean): Boolean = false
+        override fun isCancelled(): Boolean = false
+        override fun isDone(): Boolean = true
+        override fun get(): RecordMetadata = result
+        override fun get(timeout: Long, unit: TimeUnit): RecordMetadata {
+            recordedTimeout = timeout
+            recordedUnit = unit
+            return result
+        }
     }
 }

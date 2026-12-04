@@ -25,7 +25,7 @@ import java.util.Properties
  *
  * ## 동작 / 계약
  * - [topic]은 publish되는 모든 snapshot에 사용하는 Kafka topic입니다.
- * - [publishTimeout]은 Kafka acknowledgement를 기다리는 blocking wait를 제한합니다.
+ * - [publishTimeout]은 Kafka acknowledgement를 기다리는 blocking wait를 제한하며, sub-millisecond 값도 보존합니다.
  * - [flushAfterSend]는 acknowledgement가 성공한 뒤 [Producer.flush]를 호출합니다.
  * - [closeProducerOnClose]는 [VanillaKafkaCdoSnapshotRepository.close]가 producer를 close할지 제어합니다.
  *   producer는 보통 application lifecycle이 소유하므로 기본값은 `false`입니다.
@@ -69,7 +69,7 @@ data class VanillaKafkaCdoSnapshotRepositoryOptions private constructor(
  * ## 동작 / 계약
  * - [saveSnapshot]은 [options.topic]으로 Kafka record를 publish하며,
  *   key에는 [keyMapper], value에는 encode된 snapshot event payload를 사용합니다.
- * - publish는 [VanillaKafkaCdoSnapshotRepositoryOptions.publishTimeout]까지 block합니다.
+ * - publish는 [VanillaKafkaCdoSnapshotRepositoryOptions.publishTimeout]까지 block하며, sub-millisecond 값도 보존합니다.
  * - publish failure는 [RuntimeException]으로 전파되므로 [persist]가 error 시 audit-log head를 advance하지 않습니다.
  * - [InterruptedException]은 전파 전에 thread interrupt flag를 복원합니다.
  * - **이 repository는 write-only입니다.** 모든 read method는 empty/false/0을 반환합니다.

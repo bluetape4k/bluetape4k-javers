@@ -5,7 +5,6 @@ import io.bluetape4k.javers.repository.event.CdoSnapshotEventPublisher
 import io.bluetape4k.support.requireNotBlank
 import org.apache.kafka.clients.producer.Producer
 import org.apache.kafka.clients.producer.ProducerRecord
-import java.util.concurrent.TimeUnit
 
 /**
  * vanilla Apache Kafka [Producer]를 통해 JaVers snapshot event를 publish합니다.
@@ -13,7 +12,7 @@ import java.util.concurrent.TimeUnit
  * ## 동작 / 계약
  * - [options.topic]으로 publish합니다.
  * - Kafka record key에는 [keyMapper]를 사용합니다.
- * - send acknowledgement를 [VanillaKafkaCdoSnapshotRepositoryOptions.publishTimeout]까지 기다립니다.
+ * - send acknowledgement를 [VanillaKafkaCdoSnapshotRepositoryOptions.publishTimeout]까지 nanosecond precision으로 기다립니다.
  * - acknowledgement가 성공하면 선택적으로 flush합니다.
  * - [VanillaKafkaCdoSnapshotRepositoryOptions.closeProducerOnClose]가 `true`일 때만 producer를 close합니다.
  */
@@ -36,7 +35,8 @@ class VanillaKafkaSnapshotEventPublisher(
 
         val record = ProducerRecord(options.topic, key, event.payload)
         try {
-            producer.send(record).get(options.publishTimeout.toMillis(), TimeUnit.MILLISECONDS)
+            val timeout = options.publishTimeout.toKafkaPublishTimeout()
+            producer.send(record).get(timeout.value, timeout.unit)
             if (options.flushAfterSend) {
                 producer.flush()
             }
