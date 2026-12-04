@@ -9,7 +9,6 @@ import io.bluetape4k.support.requireGt
 import org.springframework.kafka.core.KafkaTemplate
 import java.time.Duration
 import java.util.concurrent.ExecutionException
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
 /**
@@ -18,7 +17,8 @@ import java.util.concurrent.TimeoutException
  * ## 계약
  * Spring transaction synchronization이 active이면 event를 `afterCommit`에서 보냅니다.
  * 그렇지 않으면 즉시 보냅니다. 두 경로 모두 Kafka acknowledgement를
- * [publishTimeout]까지 기다리며, 전송 실패·timeout·interrupt를 호출자에게 전파합니다.
+ * [publishTimeout]까지 기다리며, sub-millisecond 정밀도를 보존합니다.
+ * 전송 실패·timeout·interrupt는 호출자에게 전파합니다.
  *
  * @property kafkaTemplate domain event 전송에 사용하는 template입니다.
  * @property topicResolver domain event를 Kafka topic으로 mapping합니다.
@@ -63,8 +63,9 @@ class KafkaDomainEventPublisher(
             val topic = topicResolver(event)
             val key = keyResolver(event)
             try {
+                val timeout = publishTimeout.toKafkaPublishTimeout()
                 kafkaTemplate.send(topic, key, event)
-                    .get(publishTimeout.toMillis(), TimeUnit.MILLISECONDS)
+                    .get(timeout.value, timeout.unit)
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
                 log.warn(e) { "Kafka domain event publish interrupted. topic=$topic" }

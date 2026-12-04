@@ -142,7 +142,8 @@ Use the smallest publisher that matches the service boundary:
 
 Spring and Kafka publishers defer publication to `afterCommit` when Spring
 transaction synchronization is active. Otherwise they publish immediately. Kafka
-waits for the broker acknowledgement up to `publishTimeout`; send failure,
+waits for the broker acknowledgement up to `publishTimeout` while preserving
+sub-millisecond precision; send failure,
 timeout, and interruption are propagated from the immediate call or transaction
 completion, while rollback sends nothing. NATS publishes synchronously from the
 repository call using the subject resolver and serializer supplied by the consumer.
