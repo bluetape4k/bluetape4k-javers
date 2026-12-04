@@ -679,7 +679,7 @@ jobs:
           RESULTS: ${{ join(needs.*.result, ',') }}
         run: |
           echo "Nightly results: $RESULTS"
-          if echo "$RESULTS" | grep -qE "failure|cancelled"; then
+          if grep -qE "failure|cancelled" <<<"$RESULTS"; then
             echo "Nightly failed"
             exit 1
           fi
