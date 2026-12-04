@@ -22,7 +22,7 @@ import java.time.Duration
  * - [saveSnapshot]은 [topic]이 설정되어 있으면 해당 topic으로 publish하고,
  *   그렇지 않으면 [KafkaTemplate] default topic으로 publish합니다.
  *   GlobalId를 key로, encode된 snapshot을 value로 사용합니다.
- * - publish는 [publishTimeout]까지 block합니다(기본 30초). [java.util.concurrent.TimeoutException]은
+ * - publish는 [publishTimeout]까지 block하며 sub-millisecond 값도 보존합니다(기본 30초). [java.util.concurrent.TimeoutException]은
  *   [RuntimeException]으로 wrap되어 전파되므로 [persist]가 head를 advance하지 않습니다.
  * - publish failure는 [RuntimeException]으로 전파되어 [persist]가 failure를 보고
  *   error 시 audit-log head를 advance하지 않습니다.
