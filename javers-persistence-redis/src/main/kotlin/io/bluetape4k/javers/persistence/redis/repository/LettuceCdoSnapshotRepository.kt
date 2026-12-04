@@ -13,6 +13,7 @@ import io.bluetape4k.support.asByteArray
 import io.bluetape4k.support.asInt
 import io.bluetape4k.support.asLongOrNull
 import io.lettuce.core.RedisClient
+import io.lettuce.core.TransactionResult
 import io.lettuce.core.api.StatefulRedisConnection
 import org.javers.common.exception.JaversException
 import org.javers.core.commit.Commit
@@ -26,14 +27,21 @@ import kotlin.concurrent.withLock
  *
  * ## 동작 / 계약
  * - Snapshot은 `javers:{name}:snapshot:{globalId}` key의 Redis LIST에 newest-first로 저장됩니다.
- * - [saveSnapshot]은 MULTI/EXEC transaction으로 snapshot LPUSH와 GlobalId index HSET을 atomic하게 수행합니다.
- * - [persist]는 JaVers commit의 모든 snapshot과 commit sequence update를 하나의 MULTI/EXEC boundary로 batch 처리합니다.
- * - [projectSnapshot]은 replay된 snapshot과 그 commit sequence를 하나의 MULTI/EXEC boundary에서 복원합니다.
+ * - [saveSnapshot]은 MULTI/EXEC transaction으로 snapshot LPUSH와 GlobalId index HSET을 atomic하게 수행하고
+ *   각 command-level EXEC 결과를 검증합니다.
+ * - [persist]는 JaVers commit의 모든 snapshot과 commit sequence update를 하나의 MULTI/EXEC boundary로 batch 처리하고
+ *   부분 command 실패를 성공으로 취급하지 않습니다.
+ *   transaction 시작 전에 pending commit marker를 기록하고 성공 후 complete 상태로 전환하므로, 부분 실패가
+ *   남긴 sequence는 재시작 시 head로 복원되지 않습니다. complete marker의 정리는 best-effort이며 정리
+ *   실패가 발생해도 이미 검증된 commit의 head 복원을 막지 않습니다.
+ * - [projectSnapshot]은 replay된 snapshot과 그 commit sequence를 하나의 MULTI/EXEC boundary에서 복원하며
+ *   transaction result를 검증합니다.
  * - shared synchronous Lettuce connection은 pipelined transaction에 대해 thread-safe하지 않으므로
  *   전체 MULTI/EXEC sequence를 [ReentrantLock]으로 직렬화합니다. 그렇지 않으면 concurrent caller가
  *   `multi()`와 `exec()` 사이에 command를 interleave할 수 있습니다.
  * - transaction failure 시 DISCARD를 시도합니다(DISCARD 중 failure는 별도로 log합니다).
- *   원래 exception은 전파되어 [persist]가 audit-log head를 advance하지 않습니다.
+ *   원래 exception은 전파되어 [persist]가 audit-log head를 advance하지 않습니다. pending marker는
+ *   운영자가 부분 상태를 복구할 때까지 유지되며, 정상 transaction은 complete marker로 먼저 확정됩니다.
  * - 기본 codec은 [JaversCodecs.LZ4Fory](LZ4 + Fory serialization)입니다.
  * - caller가 [client]를 소유합니다. 이 repository는 해당 client에서 연 read/write connection만 소유하며
  *   [close]에서 닫습니다.
@@ -62,6 +70,9 @@ class LettuceCdoSnapshotRepository(
     companion object: KLogging() {
         private const val CACHE_KEY_SET = "globalId:set"
         private const val SEQUENCE_SET = "sequence:set"
+        private const val PENDING_TRANSACTION_SET = "pending-transaction:set"
+        private const val PENDING_MARKER = "pending:"
+        private const val COMPLETE_MARKER = "complete:"
         private const val SNAPSHOT_SUFFIX = "snapshot:"
     }
 
@@ -70,6 +81,9 @@ class LettuceCdoSnapshotRepository(
 
     // CommitId -> sequence number mapping을 저장하는 Redis HASH key입니다.
     private val sequenceSetKey: String = "javers:$name:$SEQUENCE_SET"
+
+    // 완료되지 않은 transaction의 CommitId를 저장하는 Redis HASH key입니다.
+    private val pendingTransactionSetKey: String = "javers:$name:$PENDING_TRANSACTION_SET"
 
     // GlobalId별 snapshot을 저장하는 Redis LIST key prefix입니다.
     private val snapshotPrefix = "javers:$name:$SNAPSHOT_SUFFIX"
@@ -105,6 +119,7 @@ class LettuceCdoSnapshotRepository(
     }
 
     override fun getSeq(commitId: CommitId): Long {
+        ensureCommitIsNotPending(commitId)
         val sequenceText = commands.hget(sequenceSetKey, commitId.value())
         val seq = when {
             sequenceText == null -> 0L
@@ -120,8 +135,12 @@ class LettuceCdoSnapshotRepository(
     }
 
     override fun loadHeadId(): CommitId? {
+        val incompleteCommitIds = commands.hgetall(pendingTransactionSetKey)
+            .filterValues { value -> !value.toString().startsWith(COMPLETE_MARKER) }
+            .keys
         val latestCommitId = commands.hgetall(sequenceSetKey)
             .asSequence()
+            .filter { (commitIdValue, _) -> commitIdValue !in incompleteCommitIds }
             .map { (commitIdValue, sequenceValue) ->
                 val sequenceText = sequenceValue.toString()
                 val sequence = sequenceValue.asLongOrNull()
@@ -158,7 +177,10 @@ class LettuceCdoSnapshotRepository(
             try {
                 writeCommands.multi()
                 queueSaveSnapshot(snapshot, value)
-                writeCommands.exec()
+                writeCommands.exec().requireSuccessful(
+                    expectedResponses = 2,
+                    operation = "saving snapshot",
+                )
                 log.debug {
                     "Saved snapshot. " +
                         RedisIdentifierDiagnostics.format(snapshot.globalId.value(), "globalId") +
@@ -181,12 +203,18 @@ class LettuceCdoSnapshotRepository(
         val encodedSnapshots = commit.snapshots.map { snapshot -> snapshot to encode(snapshot) }
         transactionLock.withLock {
             try {
+                markPendingTransaction(commit.id, sequence)
                 writeCommands.multi()
                 encodedSnapshots.forEach { (snapshot, value) ->
                     queueSaveSnapshot(snapshot, value)
                 }
                 writeCommands.hset(sequenceSetKey, commit.id.value(), sequence.toString())
-                writeCommands.exec()
+                writeCommands.exec().requireSuccessful(
+                    expectedResponses = encodedSnapshots.size * 2 + 1,
+                    operation = "persisting snapshot commit",
+                )
+                markTransactionComplete(commit.id, sequence)
+                clearPendingTransactionBestEffort(commit.id)
                 log.debug {
                     "Persisted Redis snapshot commit. " +
                         RedisIdentifierDiagnostics.format(commit.id.value(), "commitId") +
@@ -209,10 +237,16 @@ class LettuceCdoSnapshotRepository(
         val value = encode(snapshot)
         transactionLock.withLock {
             try {
+                markPendingTransaction(snapshot.commitMetadata.id, sequence)
                 writeCommands.multi()
                 queueSaveSnapshot(snapshot, value)
                 writeCommands.hset(sequenceSetKey, snapshot.commitMetadata.id.value(), sequence.toString())
-                writeCommands.exec()
+                writeCommands.exec().requireSuccessful(
+                    expectedResponses = 3,
+                    operation = "projecting snapshot",
+                )
+                markTransactionComplete(snapshot.commitMetadata.id, sequence)
+                clearPendingTransactionBestEffort(snapshot.commitMetadata.id)
                 log.debug {
                     "Projected Redis snapshot. " +
                         RedisIdentifierDiagnostics.format(snapshot.commitMetadata.id.value(), "commitId") +
@@ -234,6 +268,53 @@ class LettuceCdoSnapshotRepository(
         val key = makeSnapshotKey(snapshot.globalId.value())
         writeCommands.lpush(key, value)
         writeCommands.hset(cacheSetKey, snapshot.globalId.value(), snapshot.version)
+    }
+
+    private fun markPendingTransaction(commitId: CommitId, sequence: Long) {
+        writeCommands.hset(pendingTransactionSetKey, commitId.value(), "$PENDING_MARKER$sequence")
+    }
+
+    private fun markTransactionComplete(commitId: CommitId, sequence: Long) {
+        writeCommands.hset(pendingTransactionSetKey, commitId.value(), "$COMPLETE_MARKER$sequence")
+    }
+
+    private fun clearPendingTransactionBestEffort(commitId: CommitId) {
+        runCatching { writeCommands.hdel(pendingTransactionSetKey, commitId.value()) }
+            .onFailure { e ->
+                log.warn(e) {
+                    "Failed to clear completed Redis transaction marker. " +
+                        RedisIdentifierDiagnostics.format(commitId.value(), "commitId")
+                }
+            }
+    }
+
+    private fun ensureCommitIsNotPending(commitId: CommitId) {
+        val marker = commands.hget(pendingTransactionSetKey, commitId.value())?.toString()
+        check(marker == null || marker.startsWith(COMPLETE_MARKER)) {
+            "Redis commit metadata is incomplete after a failed transaction; " +
+                "repair the pending transaction before replay. " +
+                RedisIdentifierDiagnostics.format(commitId.value(), "commitId")
+        }
+    }
+
+    private fun TransactionResult.requireSuccessful(expectedResponses: Int, operation: String) {
+        check(!wasDiscarded()) {
+            "Redis transaction was discarded while $operation"
+        }
+        check(size() == expectedResponses) {
+            "Redis transaction returned ${size()} responses while $operation; expected $expectedResponses"
+        }
+
+        val failure = stream()
+            .filter { response -> response is Throwable }
+            .findFirst()
+            .orElse(null)
+        if (failure is Throwable) {
+            throw IllegalStateException(
+                "Redis transaction command failed while $operation",
+                failure,
+            )
+        }
     }
 
     override fun loadSnapshots(globalIdValue: String): List<CdoSnapshot> {

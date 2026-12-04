@@ -132,6 +132,13 @@ projector.use {
 }
 ```
 
+With the default `subscribeOnStart = true`, an empty poll before the first
+consumer assignment is not counted as idle; replay fails closed if assignment
+is still unavailable after `maxIdlePolls + 1` polls. A caller-owned consumer
+must be assigned or subscribed for the configured topic. Records from another
+topic are rejected before projection, and successful offset commits are
+explicitly limited to the configured topic partitions.
+
 The projector uses the governed `bluetape4k-kafka` `consumerOf(...)` helper when
 it creates a repository-owned consumer from configuration. You can also pass a
 caller-owned `Consumer<String, String>` directly.
