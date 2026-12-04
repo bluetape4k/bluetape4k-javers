@@ -141,7 +141,8 @@ val javers = JaversBuilder.javers()
 
 Spring과 Kafka publisher는 Spring transaction synchronization이 활성화되어 있으면
 `afterCommit`에서 발행합니다. 그렇지 않으면 즉시 발행합니다. Kafka는
-`publishTimeout`까지 broker acknowledgement를 기다리며, 전송 실패·timeout·interrupt를
+sub-millisecond 정밀도를 보존하면서 `publishTimeout`까지 broker acknowledgement를
+기다리며, 전송 실패·timeout·interrupt를
 즉시 호출 또는 트랜잭션 완료에서 전달하고 rollback에서는 전송하지 않습니다. NATS는
 consumer가 제공한 subject resolver와 serializer를 사용해 repository 호출 안에서
 동기적으로 발행합니다.

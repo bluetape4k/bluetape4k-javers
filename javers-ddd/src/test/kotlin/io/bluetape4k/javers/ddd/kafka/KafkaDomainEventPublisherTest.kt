@@ -90,6 +90,35 @@ class KafkaDomainEventPublisherTest {
     }
 
     @Test
+    fun `publisher preserves publish timeout precision`() {
+        val cases = listOf(
+            Duration.ofNanos(1) to (1L to TimeUnit.NANOSECONDS),
+            Duration.ofNanos(999_000) to (999_000L to TimeUnit.NANOSECONDS),
+            Duration.ofMillis(1) to (1_000_000L to TimeUnit.NANOSECONDS),
+            Duration.ofMillis(Long.MAX_VALUE) to (Long.MAX_VALUE to TimeUnit.MILLISECONDS),
+        )
+
+        cases.forEachIndexed { index, (publishTimeout, expected) ->
+            val kafkaTemplate = mockk<KafkaTemplate<String, DomainEvent>>()
+            val sendResult = mockk<SendResult<String, DomainEvent>>()
+            val event = TestEvent(aggregateId = "order-timeout-$index")
+            val sendFuture = RecordingSendFuture(sendResult)
+            every {
+                kafkaTemplate.send("domain-events", event.aggregateId, event)
+            } returns sendFuture
+
+            KafkaDomainEventPublisher(
+                kafkaTemplate = kafkaTemplate,
+                topicResolver = { "domain-events" },
+                publishTimeout = publishTimeout,
+            ).publish(event)
+
+            sendFuture.timeout shouldBeEqualTo expected.first
+            sendFuture.unit shouldBeEqualTo expected.second
+        }
+    }
+
+    @Test
     fun `publisher restores interrupt status when Kafka send is interrupted`() {
         val kafkaTemplate = mockk<KafkaTemplate<String, DomainEvent>>()
         val event = TestEvent(aggregateId = "order-interrupted")
@@ -149,15 +178,17 @@ class KafkaDomainEventPublisherTest {
         val transactionManager = LocalTransactionManager()
         val sendResult = mockk<SendResult<String, DomainEvent>>()
         val event = TestEvent(aggregateId = "order-commit")
+        val sendFuture = RecordingSendFuture(sendResult)
         every {
             kafkaTemplate.send("domain-events", "order-commit", event)
         } answers {
             transactionManager.phases += "send"
-            CompletableFuture.completedFuture(sendResult)
+            sendFuture
         }
         val publisher = KafkaDomainEventPublisher(
             kafkaTemplate = kafkaTemplate,
             topicResolver = { "domain-events" },
+            publishTimeout = Duration.ofNanos(1),
         )
         val transactionTemplate = TransactionTemplate(transactionManager)
 
@@ -167,6 +198,8 @@ class KafkaDomainEventPublisherTest {
         }
 
         verify(exactly = 1) { kafkaTemplate.send("domain-events", "order-commit", event) }
+        sendFuture.timeout shouldBeEqualTo 1L
+        sendFuture.unit shouldBeEqualTo TimeUnit.NANOSECONDS
         transactionManager.phases shouldBeEqualTo listOf("begin", "commit", "send")
         transactionManager.commitCount shouldBeEqualTo 1
         transactionManager.rollbackCount shouldBeEqualTo 0
@@ -244,6 +277,19 @@ class KafkaDomainEventPublisherTest {
         override fun doRollback(status: DefaultTransactionStatus) {
             rollbackCount++
             phases += "rollback"
+        }
+    }
+
+    private class RecordingSendFuture(
+        private val sendResult: SendResult<String, DomainEvent>,
+    ): CompletableFuture<SendResult<String, DomainEvent>>() {
+        var timeout: Long? = null
+        var unit: TimeUnit? = null
+
+        override fun get(timeout: Long, unit: TimeUnit): SendResult<String, DomainEvent> {
+            this.timeout = timeout
+            this.unit = unit
+            return sendResult
         }
     }
 
